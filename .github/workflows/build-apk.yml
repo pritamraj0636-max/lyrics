@@ -1,0 +1,383 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Create Android project
+        run: |
+          set -e
+          ZIP="$(ls *.zip 2>/dev/null | head -n 1 || true)"
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: repo me koi .zip file nahi mili. WhatsAppMic.zip upload karo."
+            exit 1
+          fi
+          echo "Using $ZIP"
+          P=wamic
+          J=$P/app/src/main/java/com/wamic/app
+          A=$P/app/src/main/assets
+          mkdir -p "$J" "$A"
+          unzip -p "$ZIP" core/injector.js > "$A/injector.js"
+          test -s "$A/injector.js"
+
+          cat > $P/settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WAMic"
+          include ':app'
+          EOF
+
+          cat > $P/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > $P/gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > $P/app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+          }
+
+          android {
+              namespace 'com.wamic.app'
+              compileSdk 34
+
+              defaultConfig {
+                  applicationId 'com.wamic.app'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > $P/app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+              <application
+                  android:label="WA Mic"
+                  android:theme="@android:style/Theme.Material.NoActionBar"
+                  android:usesCleartextTraffic="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $J/MainActivity.java <<'EOF'
+          package com.wamic.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Gravity;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.webkit.PermissionRequest;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.widget.CheckBox;
+          import android.widget.LinearLayout;
+          import android.widget.SeekBar;
+          import android.widget.TextView;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+
+          public class MainActivity extends Activity {
+              private static final String HOME = "https://web.whatsapp.com/";
+              private static final String UA =
+                      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                              + "Chrome/124.0.0.0 Safari/537.36";
+
+              private WebView web;
+              private TextView label;
+              private SeekBar seek;
+              private CheckBox box;
+              private SharedPreferences prefs;
+              private String injectorJs;
+              private PermissionRequest pending;
+              private int tickCount = 0;
+              private final Handler handler = new Handler(Looper.getMainLooper());
+
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      ensureInjected();
+                      handler.postDelayed(this, 2000);
+                  }
+              };
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  prefs = getSharedPreferences("wamic", MODE_PRIVATE);
+
+                  try {
+                      injectorJs = readAsset("injector.js");
+                  } catch (Exception e) {
+                      injectorJs = null;
+                  }
+
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(Color.BLACK);
+
+                  web = new WebView(this);
+                  root.addView(web, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  bar.setOrientation(LinearLayout.VERTICAL);
+                  bar.setBackgroundColor(0xFF1F2C34);
+                  bar.setPadding(24, 12, 24, 12);
+
+                  LinearLayout row = new LinearLayout(this);
+                  row.setOrientation(LinearLayout.HORIZONTAL);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+
+                  label = new TextView(this);
+                  label.setTextColor(Color.WHITE);
+                  label.setTextSize(15f);
+                  row.addView(label, new LinearLayout.LayoutParams(
+                          0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                  box = new CheckBox(this);
+                  box.setText("Boost ON");
+                  box.setTextColor(Color.WHITE);
+                  box.setChecked(prefs.getBoolean("enabled", true));
+                  row.addView(box, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  bar.addView(row, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  seek = new SeekBar(this);
+                  seek.setMax(24);
+                  seek.setProgress(prefs.getInt("gain", 12));
+                  bar.addView(seek, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+                  root.addView(bar, new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  setContentView(root);
+                  updateLabel();
+
+                  seek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+                      @Override
+                      public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
+                          prefs.edit().putInt("gain", progress).apply();
+                          updateLabel();
+                          pushConfig();
+                      }
+
+                      @Override
+                      public void onStartTrackingTouch(SeekBar s) {
+                      }
+
+                      @Override
+                      public void onStopTrackingTouch(SeekBar s) {
+                      }
+                  });
+                  box.setOnCheckedChangeListener((b, checked) -> {
+                      prefs.edit().putBoolean("enabled", checked).apply();
+                      updateLabel();
+                      pushConfig();
+                  });
+
+                  WebSettings st = web.getSettings();
+                  st.setJavaScriptEnabled(true);
+                  st.setDomStorageEnabled(true);
+                  st.setDatabaseEnabled(true);
+                  st.setMediaPlaybackRequiresUserGesture(false);
+                  st.setUserAgentString(UA);
+                  st.setUseWideViewPort(true);
+                  st.setLoadWithOverviewMode(true);
+                  st.setSupportZoom(true);
+                  st.setBuiltInZoomControls(true);
+                  st.setDisplayZoomControls(false);
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public void onPageFinished(WebView view, String url) {
+                          ensureInjected();
+                      }
+                  });
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(final PermissionRequest request) {
+                          runOnUiThread(() -> handlePermission(request));
+                      }
+                  });
+
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                  }
+
+                  web.loadUrl(HOME);
+                  handler.postDelayed(tick, 1500);
+              }
+
+              private void handlePermission(PermissionRequest request) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+                          == PackageManager.PERMISSION_GRANTED) {
+                      request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                  } else {
+                      pending = request;
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                  }
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+                  super.onRequestPermissionsResult(code, perms, results);
+                  if (pending != null) {
+                      if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) {
+                          pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                      } else {
+                          pending.deny();
+                      }
+                      pending = null;
+                  }
+              }
+
+              private void updateLabel() {
+                  label.setText("Mic boost: " + seek.getProgress() + " dB"
+                          + (box.isChecked() ? "" : " (off)"));
+              }
+
+              private String configJson() {
+                  return "{\"enabled\":" + box.isChecked()
+                          + ",\"gainDb\":" + seek.getProgress()
+                          + ",\"loudness\":1}";
+              }
+
+              private void pushConfig() {
+                  String url = web.getUrl();
+                  if (url == null || !url.contains("web.whatsapp.com")) return;
+                  web.evaluateJavascript(
+                          "window.postMessage({type:'MIC_MAXIMIZER_CONFIG',payload:"
+                                  + configJson() + "},'*');", null);
+              }
+
+              private void ensureInjected() {
+                  String url = web.getUrl();
+                  if (injectorJs == null || url == null || !url.contains("web.whatsapp.com")) return;
+                  tickCount++;
+                  web.evaluateJavascript(
+                          "(function(){return window.__micMaxInjectorReady ? '1' : '0';})()",
+                          value -> {
+                              boolean fresh = value != null && value.contains("0");
+                              if (fresh) {
+                                  web.evaluateJavascript(injectorJs, null);
+                              }
+                              if (fresh || tickCount % 4 == 0) {
+                                  pushConfig();
+                              }
+                          });
+              }
+
+              private String readAsset(String name) throws Exception {
+                  InputStream in = getAssets().open(name);
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  int n;
+                  while ((n = in.read(buf)) > 0) {
+                      out.write(buf, 0, n);
+                  }
+                  in.close();
+                  return out.toString("UTF-8");
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) {
+                      web.goBack();
+                  } else {
+                      super.onBackPressed();
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  handler.removeCallbacks(tick);
+                  super.onDestroy();
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle -p wamic assembleDebug --no-daemon --stacktrace
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WAMic-apk
+          path: wamic/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: WA Mic build ${{ github.run_number }}
+          files: wamic/app/build/outputs/apk/debug/app-debug.apk
